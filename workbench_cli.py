@@ -219,25 +219,42 @@ def build_env() -> dict:
     return env
 
 
+def uses_pnpm(root: Path) -> bool:
+    return (root / "pnpm-workspace.yaml").is_file() or (root / "pnpm-lock.yaml").is_file()
+
+
+def derive_pnpm_workspace(root: Path) -> str:
+    packages = "packages:\n  - apps/desktop\n  - apps/shared\n"
+    src = root / "pnpm-workspace.yaml"
+    if not src.is_file():
+        return packages
+    text = src.read_text(encoding="utf-8")
+    rewritten, count = re.subn(r"(?m)^packages:.*(?:\r?\n[ \t]+.*)*\r?\n?", packages, text, count=1)
+    return rewritten if count else packages + "\n" + text
+
+
 def build_desktop() -> None:
     """Compile only the desktop app's web interface, in an isolated mini-workspace.
 
     The Hermes checkout is only read: sources are copied into ~/.hermes/hermes-workbench/desktop-build,
     dependencies install there with scripts disabled (so no Electron download or native compile), and
     Vite writes the bundle to desktop-build/out. Installing into the checkout itself is avoided on
-    purpose: Hermes's own installs use `npm ci`, and a narrower install there would prune its tree.
+    purpose: Hermes's own installs use frozen lockfiles, and a narrower install there would prune its tree.
     """
     root = hermes_root()
     if not root or not (root / "apps" / "desktop" / "package.json").is_file():
         raise WorkbenchError("this Hermes install has no desktop app sources (apps/desktop) to build from")
-    npm, node = node_tool("npm"), node_tool("node")
-    if not npm or not node:
-        raise WorkbenchError("building the desktop interface needs Node.js; install it (or run `hermes setup`) and retry")
+    use_pnpm = uses_pnpm(root)
+    pm_name = "pnpm" if use_pnpm else "npm"
+    pm, node = node_tool(pm_name), node_tool("node")
+    if not pm or not node:
+        need = "Node.js and pnpm" if use_pnpm else "Node.js"
+        raise WorkbenchError(f"building the desktop interface needs {need}; install it (or run `hermes setup`) and retry")
     work = build_root() / "workspace"
     print(f"hermes workbench: building the desktop interface in {build_root()} (a few minutes the first time)...")
     skip = shutil.ignore_patterns("node_modules", "dist", "release", "build", "e2e", "pr-assets")
     for app in ("desktop", "shared"):
-        # Refresh sources but keep the app's own node_modules: npm nests some packages there.
+        # Refresh sources but keep the app's own node_modules: npm/pnpm link or nest packages there.
         dest = work / "apps" / app
         if dest.is_dir():
             for entry in dest.iterdir():
@@ -245,31 +262,61 @@ def build_desktop() -> None:
                     shutil.rmtree(entry) if entry.is_dir() else entry.unlink()
         shutil.copytree(root / "apps" / app, dest, ignore=skip, dirs_exist_ok=True)
     manifest = json.loads((root / "package.json").read_text(encoding="utf-8"))
-    manifest["workspaces"] = ["apps/desktop", "apps/shared"]
-    manifest.get("scripts", {}).pop("postinstall", None)
+    scripts = manifest.get("scripts", {})
+    scripts.pop("postinstall", None)
+    if use_pnpm:
+        manifest.pop("workspaces", None)
+        scripts.pop("preinstall", None)
+        (work / "package-lock.json").unlink(missing_ok=True)
+        (work / "pnpm-workspace.yaml").write_text(derive_pnpm_workspace(root), encoding="utf-8")
+        copy_files = ("pnpm-lock.yaml", ".npmrc")
+        dep_files = (
+            work / "package.json", work / "pnpm-lock.yaml", work / "pnpm-workspace.yaml",
+            work / "apps" / "desktop" / "package.json", work / "apps" / "shared" / "package.json",
+        )
+        install_cmd = [pm, "install", "--ignore-scripts", "--no-frozen-lockfile", "--trust-lockfile"]
+    else:
+        manifest["workspaces"] = ["apps/desktop", "apps/shared"]
+        (work / "pnpm-lock.yaml").unlink(missing_ok=True)
+        (work / "pnpm-workspace.yaml").unlink(missing_ok=True)
+        copy_files = ("package-lock.json", ".npmrc")
+        dep_files = (
+            work / "package.json", work / "package-lock.json",
+            work / "apps" / "desktop" / "package.json", work / "apps" / "shared" / "package.json",
+        )
+        install_cmd = [pm, "install", "--ignore-scripts", "--no-audit", "--no-fund", "--loglevel=error"]
     (work / "package.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-    for name in ("package-lock.json", ".npmrc"):
+    for name in copy_files:
         if (root / name).is_file():
             shutil.copy2(root / name, work / name)
     # Reinstall only when the dependency manifests change (i.e. after a Hermes update touched them).
-    deps = hashlib.sha256(b"".join(p.read_bytes() for p in (
-        work / "package.json", work / "package-lock.json", work / "apps" / "desktop" / "package.json",
-        work / "apps" / "shared" / "package.json") if p.is_file())).hexdigest()
+    deps = hashlib.sha256(b"".join(p.read_bytes() for p in dep_files if p.is_file())).hexdigest()
     deps_stamp = work / ".deps-stamp"
     env = build_env()
 
     def install() -> None:
         print("hermes workbench: installing interface dependencies (scripts disabled)...")
         deps_stamp.unlink(missing_ok=True)
-        code = subprocess.call([npm, "install", "--ignore-scripts", "--no-audit", "--no-fund", "--loglevel=error"], cwd=work, env=env)
+        code = subprocess.call(install_cmd, cwd=work, env=env)
         if code != 0:
-            raise WorkbenchError(f"npm install failed with exit code {code}")
+            raise WorkbenchError(f"{pm_name} install failed with exit code {code}")
         deps_stamp.write_text(deps, encoding="utf-8")
 
     staging = build_root() / "out.staging"
-    vite = work / "node_modules" / "vite" / "bin" / "vite.js"
+
+    def find_vite() -> Path | None:
+        for candidate in (
+            work / "apps" / "desktop" / "node_modules" / "vite" / "bin" / "vite.js",
+            work / "node_modules" / "vite" / "bin" / "vite.js",
+        ):
+            if candidate.is_file():
+                return candidate
+        return None
 
     def compile_interface() -> bool:
+        vite = find_vite()
+        if not vite:
+            return False
         shutil.rmtree(staging, ignore_errors=True)
         print("hermes workbench: compiling the interface...")
         code = subprocess.call([node, str(vite), "build", "--outDir", str(staging), "--emptyOutDir", "--logLevel", "warn"],
@@ -431,7 +478,10 @@ def ask(question: str) -> bool:
 
 def can_build() -> bool:
     root = hermes_root()
-    return bool(root and (root / "apps" / "desktop" / "package.json").is_file() and node_tool("npm") and node_tool("node"))
+    if not root or not (root / "apps" / "desktop" / "package.json").is_file():
+        return False
+    pm = "pnpm" if uses_pnpm(root) else "npm"
+    return bool(node_tool(pm) and node_tool("node"))
 
 
 def ensure_interface() -> None:
