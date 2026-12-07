@@ -25,12 +25,14 @@
     return path + (path.indexOf('?') < 0 ? '?' : '&') + 'profile=' + encodeURIComponent(p);
   }
 
-  async function wsUrl() {
-    return await sdk.buildWsUrl('/api/ws');
+  async function wsUrl(p) {
+    var target = p && p !== 'default' ? withProfile('/api/ws', p) : '/api/ws';
+    return await sdk.buildWsUrl(target);
   }
 
   function connection(p) {
-    return wsUrl().then(function (url) {
+    var activeProfile = p || profile;
+    return wsUrl(activeProfile).then(function (url) {
       var token = parentWin && parentWin.__HERMES_SESSION_TOKEN__ || '';
       return {
         // 'remote': the browser cannot touch the backend's disk, which is exactly the desktop's
@@ -38,7 +40,7 @@
         baseUrl: origin, token: token, wsUrl: url, mode: 'remote', remoteKind: 'url', remoteHost: location.host,
         authMode: 'token',
         isFullscreen: false, nativeOverlayWidth: 0, logs: [], source: 'local',
-        profile: p || profile, connectionId: 'local',
+        profile: activeProfile, connectionId: 'local', windowButtonPosition: null,
       };
     });
   }
@@ -111,33 +113,211 @@
     set: function (key, value) { try { localStorage.setItem('hermes-web:' + key, JSON.stringify(value)); } catch (e) {} },
   };
 
+  var maxDataUrlMb = 16;
+
   var bridge = {
     glassSupported: false, translucencySupported: false, localModelsEnabled: false,
-    guestOnboardingEnabled: false, skipIntro: true, dataUrlReadMax: 16 * 1024 * 1024,
+    guestOnboardingEnabled: false, skipIntro: true, assumeFreshInstall: false,
+    localSkin: null,
+
+    // Optional native/host capabilities intentionally absent in the browser shim.
+    // Listed explicitly so the fallback Proxy returns undefined instead of a truthy stub function.
+    uiPreferences: undefined,
+    connections: undefined,
+    desktopPluginsRoot: undefined,
+    agentPluginsRoot: undefined,
+    reconcileDesktopPlugins: undefined,
+    reconcileDesktopPluginsReport: undefined,
+    logsRoot: undefined,
+    pluginFiles: undefined,
+    git: undefined,
+    screenshot: undefined,
+    hudModifier: undefined,
+    quickEntry: undefined,
+    freeTierChallenge: undefined,
+    mcpOauth: undefined,
+    minimizeToTray: undefined,
+    windowRelay: undefined,
+    preparedSubmissions: undefined,
+    desktopMetrics: undefined,
+    probePluginRepo: undefined,
+    installDesktopPlugin: undefined,
+    removeDesktopPlugin: undefined,
+    readWindowBelow: undefined,
+    notifySupported: undefined,
+    claimStartupLatency: undefined,
+    getMachineProfile: undefined,
+    relaunchApp: undefined,
+    getPluginWsUrl: undefined,
+    getAudioWsUrl: undefined,
+    getEmbedHostOrigin: undefined,
+    refreshServedProfile: undefined,
+    probeLocalBackend: undefined,
+    recycleBackend: undefined,
+    capturePreview: undefined,
+    stageFileForAttach: undefined,
+    getStagedFileForAttach: undefined,
+    getStagedFileDisplayName: undefined,
+    watchDirectory: undefined,
+    setProfileBackend: undefined,
+    confirmSetProfileBackend: undefined,
+    clearProfileBackend: undefined,
+    confirmClearProfileBackend: undefined,
+    getSecretStorageEncryption: undefined,
+    setSecretStorageEncryption: undefined,
+    contextMenuEdit: undefined,
+    contextMenuCopyImage: undefined,
+    contextMenuSpellcheck: undefined,
+    contextMenuGuestAddWord: undefined,
+    spellcheckDictionary: undefined,
+    reachPreviewUrl: undefined,
+    syncPreviewSignins: undefined,
+    migratePreviewSigninsForProfile: undefined,
+    dropPreviewSigninsForProfile: undefined,
+    scheduleStreamWorkWake: undefined,
+    saveGatewayFile: undefined,
+    getGatewayFileStreamUrl: undefined,
+    selectSavePath: undefined,
+    saveTextFileAs: undefined,
+    gitRoot: undefined,
+    revealPath: undefined,
+    openDir: undefined,
+    renamePath: undefined,
+    writeTextFile: undefined,
+    trashPath: undefined,
+
+    dataUrlReadMax: {
+      get: function () { return Promise.resolve({ defaultMaxMb: 16, maxBytes: maxDataUrlMb * 1024 * 1024, maxMb: maxDataUrlMb }); },
+      set: function (mb) { maxDataUrlMb = Number(mb) > 0 ? Number(mb) : 16; return Promise.resolve({ defaultMaxMb: 16, maxBytes: maxDataUrlMb * 1024 * 1024, maxMb: maxDataUrlMb }); },
+    },
+
+    windowControls: { custom: false, minimize: noop, toggleMaximize: noop, close: noop },
+    getOnBattery: function () { return Promise.resolve(false); },
+    onBatteryChanged: unsubscribe,
+    reportRendererError: noop,
+    logLine: noop,
+    getRecentLogs: function () { return Promise.resolve({ lines: [], path: '' }); },
+    revealLogs: function () { return Promise.resolve({ ok: false, path: '', error: 'Native log reveal is unavailable in the browser' }); },
+    getSyncStatus: function () { return Promise.resolve(null); },
+    getRemoteDisplayReason: function () { return Promise.resolve('Hermes Workbench uses this dashboard as its backend'); },
 
     getConnection: function (p) { return connection(p); },
     getConnectionFor: function (payload) { return connection(payload && payload.profile); },
-    getGatewayWsUrl: function () { return wsUrl().then(function (url) { return { ok: true, wsUrl: url }; }, function (e) { return { ok: false, error: String(e && e.message || e) }; }); },
-    getGatewayWsUrlFor: function () { return bridge.getGatewayWsUrl(); },
-    revalidateConnection: function () { return connection(); },
+    getGatewayWsUrl: function (p) { return wsUrl(p || profile).then(function (url) { return { ok: true, wsUrl: url }; }, function (e) { return { ok: false, error: String(e && e.message || e) }; }); },
+    getGatewayWsUrlFor: function (payload) { return bridge.getGatewayWsUrl(payload && payload.profile); },
+    revalidateConnection: function () { return Promise.resolve({ ok: true, rebuilt: false }); },
     touchBackend: asyncNoop,
-    getProfileRoutes: function () { return Promise.resolve({}); },
+    getProfileRoutes: function () { return Promise.resolve([]); },
     getPoolLimits: function () { return Promise.resolve({}); },
     setPoolLimits: asyncNoop,
-    getAgentRoster: function () { return Promise.resolve([]); },
-    getBootProgress: function () { return Promise.resolve({ phase: 'ready', percent: 100 }); },
+    getAgentRoster: function () {
+      return api({ path: '/api/profiles' }).then(function (result) {
+        var list = (result && Array.isArray(result.profiles) ? result.profiles : [])
+          .map(function (item) { return String((item && item.name) || '').trim(); })
+          .filter(Boolean);
+        var names = list.length ? Array.from(new Set(list)) : [profile];
+        return {
+          agents: names.map(function (p) {
+            return {
+              connectionId: 'local', connectionKind: 'local', connectionLabel: location.host,
+              handle: p === 'default' && names.indexOf('hermes') < 0 ? 'hermes' : p,
+              profile: p, targetProfile: p,
+            };
+          }),
+          primaryConnectionId: 'local',
+          sources: [{ connectionId: 'local', kind: 'local', label: location.host, reachable: true }],
+        };
+      }, function () {
+        return {
+          agents: [], primaryConnectionId: 'local',
+          sources: [{ connectionId: 'local', kind: 'local', label: location.host, reachable: true }],
+        };
+      });
+    },
+    getBootProgress: function () {
+      return Promise.resolve({
+        error: null, fakeMode: false, message: 'Hermes Workbench is ready',
+        phase: 'runtime.ready', progress: 100, running: false, timestamp: Date.now(),
+      });
+    },
+    getBootstrapState: function () {
+      return Promise.resolve({
+        active: false, bundled: false, completedAt: Date.now(), error: null,
+        log: [], manifest: null, setupChoice: null, stages: {}, startedAt: null, unsupportedPlatform: null,
+      });
+    },
+    continueBootstrapLocal: function () { return Promise.resolve({ ok: true }); },
+    repairBootstrap: function () { return Promise.resolve({ ok: true }); },
+    resetBootstrap: function () { return Promise.resolve({ ok: true }); },
+    cancelBootstrap: function () { return Promise.resolve({ ok: true, cancelled: false }); },
+    getConnectionConfig: function (p) {
+      return Promise.resolve({
+        cloudOrg: '', envOverride: false, mode: 'remote', profile: p || profile,
+        remoteAuthMode: 'token', remoteOauthConnected: false, remoteTokenPlainText: false,
+        remoteTokenPreview: null, remoteTokenSet: true, secureTokenStorage: false,
+        remoteUrl: origin, sshHost: '', sshKeyPath: '', sshPort: null,
+        sshRemoteHermesPath: '', sshRemoteProfile: '', sshUser: '',
+      });
+    },
+    sshConfigHosts: function () { return Promise.resolve({ hosts: [] }); },
+    sshResolveHost: function () { return Promise.resolve({ hostname: null, identityFile: null, port: null, user: null }); },
+    probeConnectionConfig: function (remoteUrl) {
+      return Promise.resolve({
+        authMode: 'unknown', baseUrl: remoteUrl, error: 'Gateway reconfiguration is unavailable in the browser',
+        providers: [], reachable: false, version: null,
+      });
+    },
+    cloud: {
+      status: function () { return Promise.resolve({ portalBaseUrl: '', signedIn: false }); },
+      login: function () { return Promise.resolve({ ok: false, portalBaseUrl: '', signedIn: false }); },
+      logout: function () { return Promise.resolve({ ok: true, portalBaseUrl: '', signedIn: false }); },
+      discover: function () { return Promise.resolve({ agents: [] }); },
+      agentSignIn: function (dashboardUrl) { return Promise.resolve({ baseUrl: dashboardUrl, connected: false }); },
+    },
+    profile: {
+      get: function () { return Promise.resolve({ profile: profile }); },
+      getDefault: function () { return Promise.resolve(null); },
+      setDefault: function (route) { return Promise.resolve(route); },
+      onDefaultChanged: unsubscribe,
+      remember: function (name) { profile = (name && String(name).trim()) || 'default'; return Promise.resolve({ profile: name || null }); },
+      set: function (name) { profile = (name && String(name).trim()) || 'default'; return Promise.resolve({ profile: name || null }); },
+    },
     api: api,
     getVersion: function () {
       // Empty appVersion: the status bar hides the desktop-client version item instead of showing "vweb".
-      return Promise.resolve({ appVersion: '', electronVersion: '', nodeVersion: '', platform: navigator.platform || 'web', hermesRoot: '' });
+      return Promise.resolve({ appVersion: '', electronVersion: '', nodeVersion: '', platform: 'browser', hermesRoot: '' });
     },
     // In-app updates swap the Electron app; in the browser, update Hermes with `hermes update`.
     updates: {
-      check: function () { return Promise.resolve({ supported: false, reason: 'web', message: 'Update Hermes with `hermes update`.' }); },
-      apply: unsupported('In-app updates'),
+      check: function () { return Promise.resolve({ supported: false, reason: 'browser-hosted', message: 'Update Hermes with `hermes update`.' }); },
+      apply: function () { return Promise.resolve({ command: 'hermes update', manual: true, message: 'Update Hermes with `hermes update`.', ok: false }); },
       getBranch: function () { return Promise.resolve({ branch: '' }); },
       setBranch: function () { return Promise.resolve({ branch: '' }); },
       onProgress: unsubscribe,
+    },
+    updateHold: {
+      quit: function () { return Promise.resolve({ ok: false }); },
+      recheck: function () { return Promise.resolve({ ok: false }); },
+      startAnyway: function () { return Promise.resolve({ ok: false }); },
+    },
+    themes: {
+      fetchMarketplace: function (id) { return Promise.resolve({ displayName: id, extensionId: id, themes: [] }); },
+      searchMarketplace: function () { return Promise.resolve([]); },
+    },
+    uninstall: {
+      openAppsSettings: asyncNoop,
+      run: function () { return Promise.resolve({ error: 'Run `hermes uninstall` on the server host', ok: false }); },
+      summary: function () {
+        return Promise.resolve({
+          agent_installed: true, code_removal_allowed: false, gui_installed: true,
+          hermes_home: '', native_removal_instructions: null, packaged_app_paths: [],
+          platform: 'browser', source_built_artifacts: [], userdata_dir: '', userdata_exists: true,
+        });
+      },
+    },
+    presence: {
+      get: function () { return Promise.resolve({ system: false, idleSeconds: null, locked: false, suspended: false, seq: 0, sampledAt: Date.now() }); },
+      onChange: unsubscribe,
     },
 
     notify: function (payload) {
@@ -181,23 +361,56 @@
     onBrowserPopoutClosed: unsubscribe,
     claimAmbientCue: function () { return Promise.resolve(true); },
     setActiveWork: noop, setTitleBarTheme: noop, setNativeTheme: noop, setTranslucency: noop,
-    setKeepAwake: asyncNoop, setPreviewShortcutActive: noop,
-    fetchLinkTitle: function () { return Promise.resolve(null); },
-    resolveFavicon: function () { return Promise.resolve(null); },
+    setKeepAwake: asyncNoop, setPreviewShortcutActive: noop, setF12ShortcutActive: noop,
+    setDisableF12: noop, setActiveConnectionRoute: noop,
+    signalDeepLinkReady: function () { return Promise.resolve({ ok: true }); },
+    fetchLinkTitle: function () { return Promise.resolve(''); },
+    resolveFavicon: function () { return Promise.resolve(''); },
     // Same shape as Electron's: the browser can't check the backend's disk, so the path passes through.
     sanitizeWorkspaceCwd: function (cwd) { return Promise.resolve({ cwd: typeof cwd === 'string' ? cwd.trim() : '', sanitized: false }); },
     readPluginSource: function () { return Promise.resolve(null); },
+    normalizePreviewTarget: function () { return Promise.resolve(null); },
+    watchPreviewFile: function (url) { return Promise.resolve({ id: 'browser:' + url, path: url }); },
+    stopPreviewFileWatch: function () { return Promise.resolve(true); },
+    findInPage: function () { return Promise.resolve({ count: 0 }); },
+    stopFindInPage: asyncNoop,
+    onFoundInPage: unsubscribe,
 
     settings: {
       get: function (key) { return Promise.resolve(store.get(key, undefined)); },
       set: function (key, value) { store.set(key, value); return Promise.resolve(true); },
+      getDefaultProjectDir: function () {
+        var dir = store.get('defaultProjectDir:' + profile, null);
+        return Promise.resolve({ defaultLabel: 'Server workspace', dir: dir || null, resolvedCwd: '' });
+      },
+      pickDefaultProjectDir: function () { return Promise.resolve({ canceled: true, dir: null }); },
+      setDefaultProjectDir: function (dir) {
+        var clean = typeof dir === 'string' && dir.trim() ? dir.trim() : null;
+        store.set('defaultProjectDir:' + profile, clean);
+        return Promise.resolve({ dir: clean });
+      },
     },
-    zoom: { get: function () { return Promise.resolve(1); }, set: asyncNoop, onChange: unsubscribe },
+    zoom: {
+      get: function () { return Promise.resolve({ level: 0, percent: 100 }); },
+      factor: function () { return 1; },
+      setPercent: noop,
+      set: asyncNoop,
+      onChanged: unsubscribe,
+      onChange: unsubscribe,
+    },
     wakeIndicator: { getState: function () { return Promise.resolve({}); }, setState: noop, onState: unsubscribe },
-    petOverlay: new Proxy({}, { get: function () { return asyncNoop; } }),
+    petOverlay: {
+      open: unsupported('Pet overlay'), close: asyncNoop, setBounds: noop, setIgnoreMouse: noop,
+      setFocusable: noop, pushState: noop, control: noop, onState: unsubscribe, onControl: unsubscribe,
+    },
     introReveal: { open: asyncNoop, close: asyncNoop, skip: noop, ready: noop, onSkip: unsubscribe },
-    chatOnboarding: { grow: noop, soloBoot: noop },
-    hud: new Proxy({}, { get: function () { return asyncNoop; } }),
+    chatOnboarding: { grow: noop, soloBoot: noop, size: noop },
+    hud: {
+      nativeDrag: false, open: unsupported('HUD'), close: asyncNoop, setIgnoreMouse: noop,
+      beginMove: noop, endMove: noop, moveBy: noop, setWorkspaceTransfer: noop, setBounds: noop,
+      resetLayout: asyncNoop, setFrost: asyncNoop, setSession: noop,
+      onGoto: unsubscribe, onChanged: unsubscribe, onCursor: unsubscribe, onGameOverlay: unsubscribe,
+    },
   };
 
   // Anything else: functions resolve to undefined (the renderer treats that as "not available"),
